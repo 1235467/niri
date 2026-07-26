@@ -612,6 +612,16 @@ impl Tty {
                 self.libinput.suspend();
 
                 for device in self.devices.values_mut() {
+                    // Hand the VT over with an identity color pipeline: the next
+                    // compositor will set its own GAMMA_LUT if it cares, but it won't
+                    // know to clear our ICC DEGAMMA/CTM. We still hold DRM master until
+                    // the pause is acknowledged, so do this before pausing the device.
+                    for surface in device.surfaces.values() {
+                        if let Some(gamma_props) = &surface.gamma_props {
+                            gamma_props.clear_color_transform_for_pause(&device.drm);
+                        }
+                    }
+
                     device.drm.pause();
 
                     if let Some(lease_state) = &mut device.drm_lease_state {
@@ -703,6 +713,14 @@ impl Tty {
                             set_connector_properties(&mut props, max_bpc, true);
                         } else {
                             warn!("failed to get connector properties");
+                        }
+
+                        // Restore our DEGAMMA/CTM state (cleared on pause, and possibly
+                        // changed by whatever ran on the other VT).
+                        if let Some(gamma_props) = &surface.gamma_props {
+                            if let Err(err) = gamma_props.restore_color_transform(&device.drm) {
+                                warn!("error restoring color transforms: {err:?}");
+                            }
                         }
 
                         if let Some(ramp) = surface.pending_gamma_change.take() {
@@ -1345,6 +1363,15 @@ impl Tty {
         };
         if let Err(err) = res {
             debug!("couldn't reset gamma: {err:?}");
+        }
+
+        // Also reset DEGAMMA_LUT and CTM: a previous run with an ICC profile (ours or
+        // another compositor's) may have left transforms latched on the CRTC, and unlike
+        // GAMMA_LUT nothing else ever clears them.
+        if let Some(gamma_props) = &mut gamma_props {
+            if let Err(err) = gamma_props.set_color_transform(&device.drm, None) {
+                debug!("couldn't reset color transforms: {err:?}");
+            }
         }
 
         // Apply ICC profile if configured.
@@ -2817,9 +2844,68 @@ impl GammaProps {
         Ok(())
     }
 
+    /// Re-apply our stored DEGAMMA_LUT / CTM blobs after a session resume.
+    ///
+    /// Whatever ran on the other VT may have changed these CRTC properties; GAMMA_LUT is
+    /// restored separately (`restore_gamma` / pending gamma changes). No-op when we never
+    /// applied any color transforms, to keep the hands-off upstream behavior.
+    fn restore_color_transform(&self, device: &DrmDevice) -> anyhow::Result<()> {
+        let _span = tracy_client::span!("GammaProps::restore_color_transform");
+
+        if self.previous_degamma_blob.is_none() && self.previous_ctm_blob.is_none() {
+            return Ok(());
+        }
+
+        if let Some(prop) = self.degamma_lut {
+            let blob = self.previous_degamma_blob.map(NonZeroU64::get).unwrap_or(0);
+            device
+                .set_property(self.crtc, prop, property::Value::Blob(blob).into())
+                .context("error setting DEGAMMA_LUT")?;
+        }
+
+        if let Some(prop) = self.ctm {
+            let blob = self.previous_ctm_blob.map(NonZeroU64::get).unwrap_or(0);
+            device
+                .set_property(self.crtc, prop, property::Value::Blob(blob).into())
+                .context("error setting CTM")?;
+        }
+
+        Ok(())
+    }
+
+    /// Reset DEGAMMA_LUT / CTM / GAMMA_LUT to identity before a VT switch, without
+    /// forgetting our blobs (they are re-applied on resume).
+    ///
+    /// The compositor taking over the VT will set its own GAMMA_LUT if it cares, but
+    /// almost nothing out there touches DEGAMMA/CTM — leaving our transforms latched
+    /// would corrupt its colors. No-op when no ICC transforms are active.
+    fn clear_color_transform_for_pause(&self, device: &DrmDevice) {
+        let _span = tracy_client::span!("GammaProps::clear_color_transform_for_pause");
+
+        if self.previous_degamma_blob.is_none() && self.previous_ctm_blob.is_none() {
+            return;
+        }
+
+        for (prop, name) in [
+            (self.degamma_lut, "DEGAMMA_LUT"),
+            (self.ctm, "CTM"),
+            (Some(self.gamma_lut), "GAMMA_LUT"),
+        ] {
+            if let Some(prop) = prop {
+                if let Err(err) =
+                    device.set_property(self.crtc, prop, property::Value::Blob(0).into())
+                {
+                    warn!("error clearing {name} for VT switch: {err:?}");
+                }
+            }
+        }
+    }
+
     /// Apply ICC-derived color transforms (DEGAMMA_LUT, CTM, GAMMA_LUT) to this CRTC.
     ///
-    /// Pass `None` to clear all ICC transforms and reset to identity.
+    /// Transforms in TRC-only fallback mode (`degamma`/`ctm` set to `None`) clear the
+    /// corresponding properties. Pass `None` to clear DEGAMMA_LUT and CTM entirely
+    /// (GAMMA_LUT is left to `set_gamma`).
     fn set_color_transform(
         &mut self,
         device: &DrmDevice,
@@ -2829,8 +2915,8 @@ impl GammaProps {
 
         // --- DEGAMMA_LUT ---
         if let Some(degamma_prop) = self.degamma_lut {
-            let new_blob = if let Some(t) = transforms {
-                let mut data = bytemuck::cast_slice::<_, u8>(&t.degamma).to_vec();
+            let new_blob = if let Some(degamma) = transforms.and_then(|t| t.degamma.as_deref()) {
+                let mut data = bytemuck::cast_slice::<_, u8>(degamma).to_vec();
                 let blob = drm_ffi::mode::create_property_blob(device.as_fd(), &mut data)
                     .context("error creating DEGAMMA_LUT blob")?;
                 NonZeroU64::new(u64::from(blob.blob_id))
@@ -2863,8 +2949,8 @@ impl GammaProps {
 
         // --- CTM ---
         if let Some(ctm_prop) = self.ctm {
-            let new_blob = if let Some(t) = transforms {
-                let mut data = bytemuck::cast_slice::<_, u8>(std::slice::from_ref(&t.ctm)).to_vec();
+            let new_blob = if let Some(ctm) = transforms.and_then(|t| t.ctm.as_ref()) {
+                let mut data = bytemuck::cast_slice::<_, u8>(std::slice::from_ref(ctm)).to_vec();
                 let blob = drm_ffi::mode::create_property_blob(device.as_fd(), &mut data)
                     .context("error creating CTM blob")?;
                 NonZeroU64::new(u64::from(blob.blob_id))
@@ -3640,11 +3726,13 @@ pub fn set_gamma_for_crtc(
 
 /// Load an ICC profile from `path` and apply it to the CRTC via DRM color management blobs.
 ///
-/// Requires the CRTC to support CTM and DEGAMMA_LUT properties (kernel 4.14+, i915/amdgpu/etc).
-/// If those properties are not available on this CRTC, a warning is logged and the ICC is skipped.
+/// The full DEGAMMA → CTM → GAMMA pipeline needs the CRTC to support CTM and DEGAMMA_LUT
+/// (kernel 4.14+, i915/amdgpu/etc). When either is missing, gamut mapping is disabled and a
+/// TRC-only correction is composed into the GAMMA_LUT instead (applying the CTM without a
+/// DEGAMMA stage would transform gamma-encoded values, which is invalid).
 ///
-/// Returns the inverse of the CTM (display→sRGB, linear light) so it can be stored and later used
-/// by the GPU-side ICC passthrough shader for color-managed windows.
+/// Returns the parameters the GPU-side passthrough shader needs to cancel exactly the
+/// pipeline that was actually applied.
 fn apply_icc_to_gamma_props(
     gamma_props: &mut Option<GammaProps>,
     device: &DrmDevice,
@@ -3666,22 +3754,28 @@ fn apply_icc_to_gamma_props(
         }
     };
 
-    // DEGAMMA_LUT is optional on some CRTCs. Fall back to the GAMMA_LUT size for the sRGB
-    // linearisation table when DEGAMMA isn't supported (the table will be unused, but keeping
-    // `load_icc` non-fallible is simpler than threading an Option).
-    let degamma_size = if props.degamma_lut_size.is_some() {
+    let degamma_size = if props.degamma_lut.is_some() && props.degamma_lut_size.is_some() {
         match props.degamma_size(device) {
-            Ok(n) => n as usize,
+            Ok(n) => Some(n as usize),
             Err(err) => {
                 warn!("failed to query DEGAMMA_LUT_SIZE: {err:?}");
-                return None;
+                None
             }
         }
     } else {
-        gamma_size
+        None
     };
 
-    let transforms = match crate::icc::load_icc(path, degamma_size, gamma_size) {
+    let ctm_supported = props.ctm.is_some();
+    if degamma_size.is_none() || !ctm_supported {
+        warn!(
+            "CRTC lacks {} support; ICC gamut mapping disabled, \
+             applying TRC-only correction (colors of non-sRGB primaries will be off)",
+            if ctm_supported { "DEGAMMA_LUT" } else { "CTM" },
+        );
+    }
+
+    let transforms = match crate::icc::load_icc(path, degamma_size, ctm_supported, gamma_size) {
         Ok(t) => t,
         Err(err) => {
             warn!("failed to load ICC profile {:?}: {err:?}", path);
@@ -3689,25 +3783,16 @@ fn apply_icc_to_gamma_props(
         }
     };
 
-    if props.ctm.is_none() {
-        warn!(
-            "ICC profile configured but CRTC does not support CTM property; \
-             color transform matrix will not be applied (output may look wrong for wide-gamut displays)"
-        );
-    }
-
     if let Err(err) = props.set_color_transform(device, Some(&transforms)) {
         warn!("error applying ICC color transforms: {err:?}");
         None
     } else {
         debug!(
-            "applied ICC profile {:?} (degamma={degamma_size} gamma={gamma_size}) to CRTC",
+            "applied ICC profile {:?} (degamma={degamma_size:?} ctm={ctm_supported} \
+             gamma={gamma_size}) to CRTC",
             path
         );
-        Some(crate::icc::IccPassthroughParams {
-            ctm_inverse: transforms.ctm_inverse,
-            display_gamma: transforms.display_gamma,
-        })
+        Some(transforms.passthrough_params())
     }
 }
 

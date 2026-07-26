@@ -3,17 +3,25 @@
 /// Supports matrix/shaper profiles (the common case for display profiles):
 ///   - rXYZ/gXYZ/bXYZ   primary chromaticities in D50 XYZ
 ///   - rTRC/gTRC/bTRC   transfer function: parametricCurve or curveType
+///   - vcgt             calibration ramp (composed into the GAMMA_LUT)
 ///
 /// The produced blobs can be fed directly to DRM CRTC properties via drm_ffi.
 ///
-/// Pipeline applied by the KMS hardware:
+/// Full pipeline applied by the KMS hardware (when the CRTC supports all three stages):
 ///   [sRGB compositor output]
 ///     → DEGAMMA_LUT  (remove sRGB EOTF → linear light)
 ///     → CTM          (3×3 matrix: sRGB primaries → display primaries, in linear light)
-///     → GAMMA_LUT    (apply display TRC → encoded signal for panel)
+///     → GAMMA_LUT    (apply display TRC⁻¹, then the vcgt calibration ramp → panel signal)
 ///     → [panel]
-
+///
+/// When the CRTC lacks CTM or DEGAMMA_LUT support, we fall back to a TRC-only mode: a
+/// single GAMMA_LUT composing sRGB-EOTF → display-TRC⁻¹ → vcgt. Gamut mapping is skipped
+/// (applying the CTM to gamma-encoded values would be mathematically wrong), and the
+/// passthrough parameters use an identity matrix so the shader cancels exactly what the
+/// hardware applies.
 use std::path::Path;
+
+use tracing::warn;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -37,7 +45,6 @@ pub struct DrmColorCtm {
     pub matrix: [u64; 9],
 }
 
-/// Everything needed to apply an ICC profile via DRM color management.
 /// Parameters consumed by the GPU-side ICC passthrough shader.
 ///
 /// Carried alongside an output whenever an ICC profile is active, so passthrough windows
@@ -45,47 +52,61 @@ pub struct DrmColorCtm {
 /// hardware color pipeline (DEGAMMA → CTM → GAMMA).
 #[derive(Debug, Clone, Copy)]
 pub struct IccPassthroughParams {
-    /// Inverse of the DRM CTM, row-major (display-linear → sRGB-linear).
+    /// Inverse of the DRM CTM, row-major (display-linear → sRGB-linear). Identity when the
+    /// hardware CTM is not in use (TRC-only fallback mode).
     pub ctm_inverse: [f32; 9],
-    /// Effective per-channel display gamma exponent. The shader uses
-    /// `display_linear = encoded^display_gamma` to invert the hardware GAMMA_LUT, so the
-    /// CTM cancellation operates in the same linear space the hardware does.
-    pub display_gamma: [f32; 3],
+    /// Per-channel display EOTF as ICC parametric-curve coefficients [g, a, b, c, d, e, f]:
+    /// `linear = x >= d ? (a·x + b)^g + e : c·x + f`.
+    ///
+    /// Exact for gamma and parametric TRCs; sampled curves fall back to a least-squares
+    /// power fit. The vcgt calibration ramp needs no cancellation here: a color-managed app
+    /// expects its output to pass through the calibration ramp, and the GAMMA_LUT composes
+    /// vcgt *after* TRC⁻¹, so canceling TRC⁻¹ alone leaves exactly vcgt applied.
+    pub eotf_params: [[f32; 7]; 3],
 }
 
 pub struct IccTransforms {
     /// DEGAMMA_LUT: 1D LUT removing sRGB EOTF (linearise input).
     /// Length matches the CRTC's `DEGAMMA_LUT_SIZE`; values are u16 (0..=65535 = 0.0..=1.0).
-    /// Stored as interleaved `[DrmColorLut]`.
-    pub degamma: Vec<DrmColorLut>,
+    /// `None` in TRC-only fallback mode (the property, if present, should be cleared).
+    pub degamma: Option<Vec<DrmColorLut>>,
     /// CTM: sRGB linear → display-primary linear transform.
-    pub ctm: DrmColorCtm,
-    /// GAMMA_LUT: 1D LUT applying display TRC (re-encode for panel).
+    /// `None` in TRC-only fallback mode (the property, if present, should be cleared).
+    pub ctm: Option<DrmColorCtm>,
+    /// GAMMA_LUT. In full mode: linear input → display TRC⁻¹ → vcgt. In TRC-only fallback
+    /// mode: sRGB-encoded input → sRGB EOTF → display TRC⁻¹ → vcgt, composed into one LUT.
     /// Length matches the CRTC's `GAMMA_LUT_SIZE`.
     pub gamma: Vec<DrmColorLut>,
-    /// The inverse of the CTM matrix as row-major f32[9], for use in the GPU-side passthrough
-    /// shader (applied to windows that manage their own color — mpv, Krita, Firefox, etc.).
-    /// Multiplying a pixel through this matrix undoes the DRM CTM so the output is identity.
+    /// See [`IccPassthroughParams::ctm_inverse`].
     pub ctm_inverse: [f32; 9],
-    /// Effective per-channel display gamma exponent (the display TRC's EOTF approximated as
-    /// `linear = encoded^gamma`). Used by the passthrough shader to linearise the app's output
-    /// with the *display's* transfer function instead of sRGB, so the hardware GAMMA_LUT is
-    /// also cancelled (not just the CTM). Order: [r, g, b].
-    pub display_gamma: [f32; 3],
+    /// See [`IccPassthroughParams::eotf_params`].
+    pub eotf_params: [[f32; 7]; 3],
+}
+
+impl IccTransforms {
+    pub fn passthrough_params(&self) -> IccPassthroughParams {
+        IccPassthroughParams {
+            ctm_inverse: self.ctm_inverse,
+            eotf_params: self.eotf_params,
+        }
+    }
 }
 
 /// Parse an ICC profile from a file and compute the DRM transforms.
 ///
-/// `degamma_size` / `gamma_size` must be the CRTC's reported `DEGAMMA_LUT_SIZE` /
-/// `GAMMA_LUT_SIZE`, so the produced blobs match what the hardware accepts.
+/// `gamma_size` must be the CRTC's reported `GAMMA_LUT_SIZE`. `degamma_size` must be the
+/// CRTC's `DEGAMMA_LUT_SIZE`, or `None` when the CRTC has no DEGAMMA_LUT. `ctm_supported`
+/// says whether the CRTC has a CTM property. When either CTM or DEGAMMA is unsupported,
+/// the result is in TRC-only fallback mode (see [`IccTransforms`]).
 pub fn load_icc(
     path: &Path,
-    degamma_size: usize,
+    degamma_size: Option<usize>,
+    ctm_supported: bool,
     gamma_size: usize,
 ) -> anyhow::Result<IccTransforms> {
     let data = std::fs::read(path)?;
     let profile = IccProfile::parse(&data)?;
-    profile.into_drm_transforms(degamma_size, gamma_size)
+    profile.into_drm_transforms(degamma_size, ctm_supported, gamma_size)
 }
 
 // ---------------------------------------------------------------------------
@@ -93,8 +114,7 @@ pub fn load_icc(
 // ---------------------------------------------------------------------------
 
 fn f64_to_s31_32(x: f64) -> u64 {
-    // Positive: (x * 2^32) as u64
-    // Negative: bit63 set, magnitude * 2^32
+    // Sign-magnitude, per the kernel's drm_color_ctm doc (not two's complement).
     if x >= 0.0 {
         (x * (1u64 << 32) as f64) as u64
     } else {
@@ -108,6 +128,8 @@ fn f64_to_s31_32(x: f64) -> u64 {
 // ---------------------------------------------------------------------------
 
 type Mat3 = [f64; 9];
+
+const MAT3_IDENTITY_F32: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 fn mat3_mul(a: &Mat3, b: &Mat3) -> Mat3 {
     let mut out = [0f64; 9];
@@ -166,6 +188,10 @@ fn srgb_eotf(v: f64) -> f64 {
 // ---------------------------------------------------------------------------
 // ICC parsing
 // ---------------------------------------------------------------------------
+
+/// Cap for sampled tables (TRC 'curv' and vcgt entry counts) so a malformed or malicious
+/// profile can't drive a multi-gigabyte allocation. Real display LUTs are ≤ 4096 entries.
+const MAX_TABLE_ENTRIES: usize = 1 << 20;
 
 /// Represents a 1D transfer curve from an ICC profile.
 enum Trc {
@@ -290,14 +316,85 @@ impl Trc {
     }
 }
 
+/// Express a TRC's EOTF as ICC parametric-type-4 coefficients [g, a, b, c, d, e, f]:
+/// `linear = x >= d ? (a·x + b)^g + e : c·x + f`.
+///
+/// Exact for Identity, Gamma and all parametric types (0–4 are special cases of type 4).
+/// Sampled curves are approximated with a least-squares power fit (see [`estimate_gamma`]).
+fn trc_eotf_params(trc: &Trc) -> [f64; 7] {
+    match trc {
+        Trc::Identity => [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        Trc::Gamma(g) => [*g, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        Trc::Parametric(p) => match p.len() {
+            1 => [p[0], 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            3 => {
+                // type 1: below -b/a the curve is 0.
+                let d = if p[1] != 0.0 { -p[2] / p[1] } else { 0.0 };
+                [p[0], p[1], p[2], 0.0, d, 0.0, 0.0]
+            }
+            4 => {
+                // type 2: below -b/a the curve is the constant c.
+                let d = if p[1] != 0.0 { -p[2] / p[1] } else { 0.0 };
+                [p[0], p[1], p[2], 0.0, d, p[3], p[3]]
+            }
+            5 => [p[0], p[1], p[2], p[3], p[4], 0.0, 0.0],
+            7 => [p[0], p[1], p[2], p[3], p[4], p[5], p[6]],
+            _ => [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+        Trc::Sampled(_) => [estimate_gamma(trc), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// The vcgt calibration ramp: signal → signal, applied by calibration software as the video
+/// card gamma table. Display profiles from calibration tools (DisplayCAL, ArgyllCMS)
+/// describe the display *with this ramp loaded*, so it must be composed into the GAMMA_LUT.
+enum Vcgt {
+    /// Per-channel sampled ramps (r, g, b).
+    Table([Vec<u16>; 3]),
+    /// Per-channel (gamma, min, max): y = min + (max − min) · x^gamma.
+    Formula([[f64; 3]; 3]),
+}
+
+impl Vcgt {
+    /// Evaluate the ramp for channel `ch` at x ∈ [0, 1].
+    fn eval(&self, ch: usize, x: f64) -> f64 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            Vcgt::Table(tables) => {
+                let t = &tables[ch];
+                let n = t.len();
+                if n < 2 {
+                    return x;
+                }
+                let scaled = x * (n - 1) as f64;
+                let lo = scaled.floor() as usize;
+                let hi = (lo + 1).min(n - 1);
+                let frac = scaled - lo as f64;
+                let a = t[lo] as f64 / 65535.0;
+                let b = t[hi] as f64 / 65535.0;
+                a + (b - a) * frac
+            }
+            Vcgt::Formula(f) => {
+                let [gamma, min, max] = f[ch];
+                min + (max - min) * x.powf(gamma)
+            }
+        }
+    }
+}
+
 struct IccProfile {
-    /// Column-major: [r_X, r_Y, r_Z, g_X, g_Y, g_Z, b_X, b_Y, b_Z]
-    /// But we'll store row-major for matrix math.
-    /// Row 0 = [rX, gX, bX], row 1 = [rY, gY, bY], row 2 = [rZ, gZ, bZ]
+    /// Row-major: row 0 = [rX, gX, bX], row 1 = [rY, gY, bY], row 2 = [rZ, gZ, bZ]
     xyz_matrix: Mat3,
     trc_r: Trc,
     trc_g: Trc,
     trc_b: Trc,
+    vcgt: Option<Vcgt>,
+}
+
+fn read_u8(data: &[u8], offset: usize) -> anyhow::Result<u8> {
+    data.get(offset)
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("ICC: out of bounds at offset {offset}"))
 }
 
 fn read_u32(data: &[u8], offset: usize) -> anyhow::Result<u32> {
@@ -321,11 +418,16 @@ fn read_s15f16(data: &[u8], offset: usize) -> anyhow::Result<f64> {
     Ok(raw as f64 / 65536.0)
 }
 
+fn read_sig(data: &[u8], offset: usize) -> anyhow::Result<&[u8]> {
+    data.get(offset..offset + 4)
+        .ok_or_else(|| anyhow::anyhow!("ICC: out of bounds at offset {offset}"))
+}
+
 fn read_xyz_tag(data: &[u8], offset: usize, size: usize) -> anyhow::Result<[f64; 3]> {
     if size < 20 {
         anyhow::bail!("ICC XYZType tag too small");
     }
-    let sig = &data[offset..offset + 4];
+    let sig = read_sig(data, offset)?;
     if sig != b"XYZ " {
         anyhow::bail!("ICC: expected XYZ tag type, got {:?}", sig);
     }
@@ -339,9 +441,9 @@ fn read_trc_tag(data: &[u8], offset: usize, size: usize) -> anyhow::Result<Trc> 
     if size < 8 {
         anyhow::bail!("ICC TRC tag too small");
     }
-    let sig = &data.get(offset..offset + 4).ok_or_else(|| anyhow::anyhow!("ICC TRC oob"))?;
+    let sig = read_sig(data, offset)?;
 
-    if *sig == b"para" {
+    if sig == b"para" {
         // parametricCurveType
         let func_type = read_u16(data, offset + 8)?;
         let n_params = match func_type {
@@ -359,7 +461,7 @@ fn read_trc_tag(data: &[u8], offset: usize, size: usize) -> anyhow::Result<Trc> 
         return Ok(Trc::Parametric(params));
     }
 
-    if *sig == b"curv" {
+    if sig == b"curv" {
         let count = read_u32(data, offset + 8)? as usize;
         if count == 0 {
             return Ok(Trc::Identity);
@@ -368,6 +470,9 @@ fn read_trc_tag(data: &[u8], offset: usize, size: usize) -> anyhow::Result<Trc> 
             // Single u8.8 fixed-point value = gamma exponent
             let val = read_u16(data, offset + 12)?;
             return Ok(Trc::Gamma(val as f64 / 256.0));
+        }
+        if count > MAX_TABLE_ENTRIES {
+            anyhow::bail!("ICC: curve table too large ({count} entries)");
         }
         // Sampled curve
         let mut samples = Vec::with_capacity(count);
@@ -378,6 +483,69 @@ fn read_trc_tag(data: &[u8], offset: usize, size: usize) -> anyhow::Result<Trc> 
     }
 
     anyhow::bail!("ICC: unknown TRC tag type {:?}", sig)
+}
+
+fn read_vcgt_tag(data: &[u8], offset: usize, size: usize) -> anyhow::Result<Vcgt> {
+    if size < 12 {
+        anyhow::bail!("ICC vcgt tag too small");
+    }
+    let sig = read_sig(data, offset)?;
+    if sig != b"vcgt" {
+        anyhow::bail!("ICC: expected vcgt tag type, got {:?}", sig);
+    }
+
+    match read_u32(data, offset + 8)? {
+        // Table variant.
+        0 => {
+            let channels = read_u16(data, offset + 12)? as usize;
+            let count = read_u16(data, offset + 14)? as usize;
+            let entry_size = read_u16(data, offset + 16)? as usize;
+            if channels != 1 && channels != 3 {
+                anyhow::bail!("ICC vcgt: unsupported channel count {channels}");
+            }
+            if count < 2 || count > MAX_TABLE_ENTRIES {
+                anyhow::bail!("ICC vcgt: bad entry count {count}");
+            }
+            if entry_size != 1 && entry_size != 2 {
+                anyhow::bail!("ICC vcgt: unsupported entry size {entry_size}");
+            }
+
+            let base = offset + 18;
+            let mut tables = Vec::with_capacity(3);
+            for ch in 0..channels {
+                let mut table = Vec::with_capacity(count);
+                for i in 0..count {
+                    let off = base + (ch * count + i) * entry_size;
+                    let v = if entry_size == 2 {
+                        read_u16(data, off)?
+                    } else {
+                        let b = read_u8(data, off)? as u16;
+                        b << 8 | b
+                    };
+                    table.push(v);
+                }
+                tables.push(table);
+            }
+            if channels == 1 {
+                let t = tables[0].clone();
+                tables.push(t.clone());
+                tables.push(t);
+            }
+            let [r, g, b] = <[Vec<u16>; 3]>::try_from(tables).unwrap();
+            Ok(Vcgt::Table([r, g, b]))
+        }
+        // Formula variant: 9 × u16.16 fixed-point (per channel: gamma, min, max).
+        1 => {
+            let mut f = [[0f64; 3]; 3];
+            for (ch, params) in f.iter_mut().enumerate() {
+                for (k, param) in params.iter_mut().enumerate() {
+                    *param = read_u32(data, offset + 12 + (ch * 3 + k) * 4)? as f64 / 65536.0;
+                }
+            }
+            Ok(Vcgt::Formula(f))
+        }
+        other => anyhow::bail!("ICC vcgt: unknown variant {other}"),
+    }
 }
 
 impl IccProfile {
@@ -398,6 +566,7 @@ impl IccProfile {
         let mut r_trc = None;
         let mut g_trc = None;
         let mut b_trc = None;
+        let mut vcgt = None;
 
         for i in 0..tag_count {
             let base = 132 + i * 12;
@@ -412,6 +581,12 @@ impl IccProfile {
                 b"rTRC" => r_trc = Some(read_trc_tag(data, offset, size)?),
                 b"gTRC" => g_trc = Some(read_trc_tag(data, offset, size)?),
                 b"bTRC" => b_trc = Some(read_trc_tag(data, offset, size)?),
+                b"vcgt" => match read_vcgt_tag(data, offset, size) {
+                    Ok(v) => vcgt = Some(v),
+                    // A broken calibration tag shouldn't reject the whole profile, but
+                    // silently dropping it would apply the profile wrong — make it loud.
+                    Err(err) => warn!("ignoring malformed vcgt tag in ICC profile: {err:?}"),
+                },
                 _ => {}
             }
         }
@@ -434,86 +609,118 @@ impl IccProfile {
             trc_r: r_trc.unwrap_or(Trc::Identity),
             trc_g: g_trc.unwrap_or(Trc::Identity),
             trc_b: b_trc.unwrap_or(Trc::Identity),
+            vcgt,
         })
     }
 
     fn into_drm_transforms(
         self,
-        degamma_size: usize,
+        degamma_size: Option<usize>,
+        ctm_supported: bool,
         gamma_size: usize,
     ) -> anyhow::Result<IccTransforms> {
-        anyhow::ensure!(degamma_size >= 2, "DEGAMMA_LUT_SIZE too small ({degamma_size})");
         anyhow::ensure!(gamma_size >= 2, "GAMMA_LUT_SIZE too small ({gamma_size})");
 
-        // --- CTM ---
-        // We want: display_linear = CTM × sRGB_linear
-        // CTM = M_display^-1 × M_sRGB_D50
-        // where M_display = self.xyz_matrix, M_sRGB_D50 = SRGB_TO_XYZ_D50
-        let m_disp_inv = mat3_inv(&self.xyz_matrix)?;
-        let ctm_mat = mat3_mul(&m_disp_inv, &SRGB_TO_XYZ_D50);
-
-        let matrix = ctm_mat.map(f64_to_s31_32);
-        let ctm = DrmColorCtm { matrix };
-
-        // --- DEGAMMA_LUT: remove sRGB EOTF → linear ---
-        let mut degamma = Vec::with_capacity(degamma_size);
-        for i in 0..degamma_size {
-            let x = i as f64 / (degamma_size - 1) as f64;
-            let lin = srgb_eotf(x);
-            let v = (lin.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-            degamma.push(DrmColorLut {
-                red: v,
-                green: v,
-                blue: v,
-                reserved: 0,
-            });
-        }
-
-        // --- GAMMA_LUT: apply display TRC → encoded signal ---
-        // Each channel may have its own TRC.
-        let mut gamma = Vec::with_capacity(gamma_size);
-        for i in 0..gamma_size {
-            let x = i as f64 / (gamma_size - 1) as f64;
-            let r = (self.trc_r.oetf(x).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-            let g = (self.trc_g.oetf(x).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-            let b = (self.trc_b.oetf(x).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-            gamma.push(DrmColorLut {
-                red: r,
-                green: g,
-                blue: b,
-                reserved: 0,
-            });
-        }
-
-        // ctm_inverse: inverse of ctm_mat (sRGB→display), i.e. display→sRGB, used in the
-        // GPU-side passthrough shader to counteract the DRM CTM for passthrough windows.
-        let ctm_inv_mat = mat3_inv(&ctm_mat)?;
-        let ctm_inverse = ctm_inv_mat.map(|x| x as f32);
-
-        // Estimate a single effective gamma exponent per channel from the TRC. Used by the
-        // passthrough shader: `linear = encoded^gamma` cancels the hardware GAMMA_LUT to a
-        // good approximation for real display profiles (pure power curves are exact; sampled
-        // and parametric curves match within a few LSBs of typical display TRCs).
-        let display_gamma = [
-            estimate_gamma(&self.trc_r) as f32,
-            estimate_gamma(&self.trc_g) as f32,
-            estimate_gamma(&self.trc_b) as f32,
+        let eotf_params = [
+            trc_eotf_params(&self.trc_r).map(|v| v as f32),
+            trc_eotf_params(&self.trc_g).map(|v| v as f32),
+            trc_eotf_params(&self.trc_b).map(|v| v as f32),
         ];
 
-        Ok(IccTransforms {
-            degamma,
-            ctm,
-            gamma,
-            ctm_inverse,
-            display_gamma,
-        })
+        // Re-encode linear light for the panel: display TRC⁻¹, then the vcgt calibration
+        // ramp (the profile describes the display *with* the ramp loaded).
+        let encode = |trc: &Trc, ch: usize, linear: f64| -> u16 {
+            let encoded = trc.oetf(linear);
+            let with_vcgt = match &self.vcgt {
+                Some(v) => v.eval(ch, encoded),
+                None => encoded,
+            };
+            (with_vcgt.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
+        };
+
+        // Full mode needs both stages surrounding the CTM: DEGAMMA to feed it linear
+        // values and GAMMA to re-encode. Without either, applying the CTM would operate
+        // on gamma-encoded values, which is invalid — fall back to TRC-only correction.
+        if let (Some(degamma_size), true) = (degamma_size, ctm_supported) {
+            anyhow::ensure!(degamma_size >= 2, "DEGAMMA_LUT_SIZE too small ({degamma_size})");
+
+            // --- CTM ---
+            // We want: display_linear = CTM × sRGB_linear
+            // CTM = M_display^-1 × M_sRGB_D50
+            // where M_display = self.xyz_matrix, M_sRGB_D50 = SRGB_TO_XYZ_D50
+            let m_disp_inv = mat3_inv(&self.xyz_matrix)?;
+            let ctm_mat = mat3_mul(&m_disp_inv, &SRGB_TO_XYZ_D50);
+
+            let matrix = ctm_mat.map(f64_to_s31_32);
+            let ctm = DrmColorCtm { matrix };
+
+            // ctm_inverse: display→sRGB in linear light, used by the GPU-side passthrough
+            // shader to counteract the DRM CTM for windows that manage their own color.
+            let ctm_inverse = mat3_inv(&ctm_mat)?.map(|x| x as f32);
+
+            // --- DEGAMMA_LUT: remove sRGB EOTF → linear ---
+            let mut degamma = Vec::with_capacity(degamma_size);
+            for i in 0..degamma_size {
+                let x = i as f64 / (degamma_size - 1) as f64;
+                let lin = srgb_eotf(x);
+                let v = (lin.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                degamma.push(DrmColorLut {
+                    red: v,
+                    green: v,
+                    blue: v,
+                    reserved: 0,
+                });
+            }
+
+            // --- GAMMA_LUT: linear → display TRC⁻¹ → vcgt ---
+            let mut gamma = Vec::with_capacity(gamma_size);
+            for i in 0..gamma_size {
+                let x = i as f64 / (gamma_size - 1) as f64;
+                gamma.push(DrmColorLut {
+                    red: encode(&self.trc_r, 0, x),
+                    green: encode(&self.trc_g, 1, x),
+                    blue: encode(&self.trc_b, 2, x),
+                    reserved: 0,
+                });
+            }
+
+            Ok(IccTransforms {
+                degamma: Some(degamma),
+                ctm: Some(ctm),
+                gamma,
+                ctm_inverse,
+                eotf_params,
+            })
+        } else {
+            // TRC-only fallback: one composed GAMMA_LUT over sRGB-encoded input.
+            // No gamut mapping; the passthrough matrix is identity accordingly.
+            let mut gamma = Vec::with_capacity(gamma_size);
+            for i in 0..gamma_size {
+                let x = i as f64 / (gamma_size - 1) as f64;
+                let lin = srgb_eotf(x);
+                gamma.push(DrmColorLut {
+                    red: encode(&self.trc_r, 0, lin),
+                    green: encode(&self.trc_g, 1, lin),
+                    blue: encode(&self.trc_b, 2, lin),
+                    reserved: 0,
+                });
+            }
+
+            Ok(IccTransforms {
+                degamma: None,
+                ctm: None,
+                gamma,
+                ctm_inverse: MAT3_IDENTITY_F32,
+                eotf_params,
+            })
+        }
     }
 }
 
 /// Approximate the EOTF (encoded → linear) of a TRC as a single gamma exponent.
 ///
-/// Exact for pure-power curves; for parametric/sampled curves, fits `linear = encoded^g`
-/// by least-squares in log-log on a fixed sample grid (skipping the toe near 0 where any
+/// Exact for pure-power curves; for sampled curves, fits `linear = encoded^g` by
+/// least-squares in log-log on a fixed sample grid (skipping the toe near 0 where any
 /// linear segment dominates and would skew the exponent).
 fn estimate_gamma(trc: &Trc) -> f64 {
     if let Trc::Gamma(g) = trc {
@@ -560,6 +767,26 @@ fn estimate_gamma(trc: &Trc) -> f64 {
 mod tests {
     use super::*;
 
+    /// Reference implementation of the shader's per-channel EOTF evaluation.
+    fn eval_eotf_params(p: &[f64; 7], x: f64) -> f64 {
+        let [g, a, b, c, d, e, f] = *p;
+        if x >= d {
+            (a * x + b).max(0.0).powf(g) + e
+        } else {
+            c * x + f
+        }
+    }
+
+    fn no_vcgt(xyz_matrix: Mat3, trc: fn() -> Trc) -> IccProfile {
+        IccProfile {
+            xyz_matrix,
+            trc_r: trc(),
+            trc_g: trc(),
+            trc_b: trc(),
+            vcgt: None,
+        }
+    }
+
     #[test]
     fn s31_32_roundtrip() {
         for &v in &[0.0f64, 1.0, 0.5, -0.5, 2.5, -1.0] {
@@ -583,25 +810,23 @@ mod tests {
     #[test]
     fn identity_icc_ctm_is_near_identity() {
         // A "display" with sRGB primaries should give CTM ≈ identity.
-        let profile = IccProfile {
-            xyz_matrix: SRGB_TO_XYZ_D50,
-            trc_r: Trc::Identity,
-            trc_g: Trc::Identity,
-            trc_b: Trc::Identity,
-        };
-        let t = profile.into_drm_transforms(256, 256).unwrap();
+        let profile = no_vcgt(SRGB_TO_XYZ_D50, || Trc::Identity);
+        let t = profile.into_drm_transforms(Some(256), true, 256).unwrap();
         // Decode the 3×3 and check it's ≈ identity.
         let decode = |v: u64| -> f64 {
             let sign = if v & (1 << 63) != 0 { -1.0 } else { 1.0 };
             let mag = (v & !(1u64 << 63)) as f64 / (1u64 << 32) as f64;
             sign * mag
         };
-        let m = t.ctm.matrix;
+        let m = t.ctm.unwrap().matrix;
         for row in 0..3 {
             for col in 0..3 {
                 let expected = if row == col { 1.0 } else { 0.0 };
                 let got = decode(m[row * 3 + col]);
-                assert!((got - expected).abs() < 1e-4, "ctm[{row},{col}] = {got} expected {expected}");
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "ctm[{row},{col}] = {got} expected {expected}"
+                );
             }
         }
     }
@@ -617,37 +842,92 @@ mod tests {
     }
 
     #[test]
-    fn estimate_gamma_srgb_parametric_fits_around_2_2() {
-        // sRGB parametric type 3 (the canonical sRGB curve in ICC profiles):
-        // g=2.4, a=1/1.055, b=0.055/1.055, c=1/12.92, d=0.04045.
-        let srgb = Trc::Parametric(vec![
-            2.4,
-            1.0 / 1.055,
-            0.055 / 1.055,
-            1.0 / 12.92,
-            0.04045,
-        ]);
-        let g = estimate_gamma(&srgb);
-        // A least-squares log-log fit of sRGB to a pure power lands around 2.0–2.1
-        // (sRGB's nominal "effective gamma 2.2" comes from a different fitting metric).
-        // For the passthrough use case this is close enough — accept anything in [1.9, 2.3].
-        assert!(
-            (1.9..=2.3).contains(&g),
-            "estimated gamma {g} for sRGB parametric outside [1.9, 2.3]"
-        );
+    fn eotf_params_match_trc_eotf() {
+        // The parametric coefficients handed to the shader must evaluate to exactly the
+        // same curve the GAMMA_LUT was built from (so cancellation is exact).
+        let curves = [
+            Trc::Identity,
+            Trc::Gamma(2.2),
+            Trc::Parametric(vec![2.4]),
+            // Canonical sRGB (parametric type 3).
+            Trc::Parametric(vec![2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]),
+            // Type 2 with an offset.
+            Trc::Parametric(vec![2.0, 0.9, 0.1, 0.05]),
+        ];
+        for trc in &curves {
+            let p = trc_eotf_params(trc);
+            for i in 0..=100 {
+                let x = i as f64 / 100.0;
+                let direct = trc.eotf(x);
+                let via_params = eval_eotf_params(&p, x);
+                assert!(
+                    (direct - via_params).abs() < 1e-9,
+                    "mismatch at x={x}: eotf={direct} params={via_params}"
+                );
+            }
+        }
     }
 
     #[test]
     fn lut_size_two_is_accepted() {
         // Smallest legal LUT size — make sure we don't underflow.
+        let profile = no_vcgt(SRGB_TO_XYZ_D50, || Trc::Gamma(2.2));
+        let t = profile.into_drm_transforms(Some(2), true, 2).unwrap();
+        assert_eq!(t.degamma.unwrap().len(), 2);
+        assert_eq!(t.gamma.len(), 2);
+    }
+
+    #[test]
+    fn trc_only_fallback_when_ctm_unsupported() {
+        for (degamma_size, ctm_supported) in [(None, true), (Some(256), false), (None, false)] {
+            let profile = no_vcgt(SRGB_TO_XYZ_D50, || Trc::Gamma(2.2));
+            let t = profile
+                .into_drm_transforms(degamma_size, ctm_supported, 256)
+                .unwrap();
+            assert!(t.degamma.is_none());
+            assert!(t.ctm.is_none());
+            // The shader must not cancel a CTM that isn't applied.
+            for (i, &v) in t.ctm_inverse.iter().enumerate() {
+                let expected = if i % 4 == 0 { 1.0 } else { 0.0 };
+                assert!((v - expected).abs() < 1e-9);
+            }
+            // Composed LUT: sRGB-encoded input → linear → display 2.2 encoding.
+            let i = 128;
+            let x = i as f64 / 255.0;
+            let expected = srgb_eotf(x).powf(1.0 / 2.2);
+            let got = t.gamma[i].red as f64 / 65535.0;
+            assert!(
+                (got - expected).abs() < 1e-3,
+                "composed LUT: got {got} expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn vcgt_composes_into_gamma_lut() {
+        // Identity TRC + a vcgt ramp that halves the signal: GAMMA_LUT must be the ramp.
+        let ramp: Vec<u16> = (0..256).map(|i| (i * 65535 / 255 / 2) as u16).collect();
         let profile = IccProfile {
             xyz_matrix: SRGB_TO_XYZ_D50,
-            trc_r: Trc::Gamma(2.2),
-            trc_g: Trc::Gamma(2.2),
-            trc_b: Trc::Gamma(2.2),
+            trc_r: Trc::Identity,
+            trc_g: Trc::Identity,
+            trc_b: Trc::Identity,
+            vcgt: Some(Vcgt::Table([ramp.clone(), ramp.clone(), ramp])),
         };
-        let t = profile.into_drm_transforms(2, 2).unwrap();
-        assert_eq!(t.degamma.len(), 2);
-        assert_eq!(t.gamma.len(), 2);
+        let t = profile.into_drm_transforms(Some(256), true, 256).unwrap();
+        let mid = t.gamma[128].red as f64 / 65535.0;
+        let expected = (128.0 / 255.0) / 2.0;
+        assert!(
+            (mid - expected).abs() < 1e-2,
+            "vcgt not composed: got {mid} expected {expected}"
+        );
+    }
+
+    #[test]
+    fn vcgt_formula_eval() {
+        let v = Vcgt::Formula([[1.0, 0.0, 1.0]; 3]);
+        assert!((v.eval(0, 0.5) - 0.5).abs() < 1e-9);
+        let v = Vcgt::Formula([[2.0, 0.0, 1.0]; 3]);
+        assert!((v.eval(1, 0.5) - 0.25).abs() < 1e-9);
     }
 }

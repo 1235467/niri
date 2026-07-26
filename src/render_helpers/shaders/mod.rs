@@ -156,7 +156,13 @@ impl Shaders {
                 include_str!("icc_passthrough.frag"),
                 &[
                     UniformName::new("icc_ctm_inverse", UniformType::Matrix3x3),
-                    UniformName::new("display_gamma", UniformType::_3f),
+                    UniformName::new("icc_eotf_g", UniformType::_3f),
+                    UniformName::new("icc_eotf_a", UniformType::_3f),
+                    UniformName::new("icc_eotf_b", UniformType::_3f),
+                    UniformName::new("icc_eotf_c", UniformType::_3f),
+                    UniformName::new("icc_eotf_d", UniformType::_3f),
+                    UniformName::new("icc_eotf_e", UniformType::_3f),
+                    UniformName::new("icc_eotf_f", UniformType::_3f),
                 ],
             )
             .map_err(|err| {

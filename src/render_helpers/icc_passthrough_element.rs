@@ -42,18 +42,30 @@ impl<R: NiriRenderer> IccPassthroughRenderElement<R> {
     }
 
     fn uniforms(&self) -> Vec<Uniform<'static>> {
-        let [gr, gg, gb] = self.params.display_gamma;
+        // ctm_inverse is stored row-major (see src/icc.rs); transpose to column-major on
+        // the CPU, since GLES 2.0 requires transpose == false in glUniformMatrix3fv.
+        let m = self.params.ctm_inverse;
+        let col_major = [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]];
+
+        // Per-channel EOTF coefficients, one vec3 (R, G, B) per coefficient.
+        let e = self.params.eotf_params;
+        let coeff = |i: usize| UniformValue::_3f(e[0][i], e[1][i], e[2][i]);
+
         vec![
-            // ctm_inverse is stored row-major (see src/icc.rs); ask GL to transpose
-            // on upload so the shader sees the correct column-major matrix.
             Uniform::new(
                 "icc_ctm_inverse",
                 UniformValue::Matrix3x3 {
-                    matrices: vec![self.params.ctm_inverse],
-                    transpose: true,
+                    matrices: vec![col_major],
+                    transpose: false,
                 },
             ),
-            Uniform::new("display_gamma", UniformValue::_3f(gr, gg, gb)),
+            Uniform::new("icc_eotf_g", coeff(0)),
+            Uniform::new("icc_eotf_a", coeff(1)),
+            Uniform::new("icc_eotf_b", coeff(2)),
+            Uniform::new("icc_eotf_c", coeff(3)),
+            Uniform::new("icc_eotf_d", coeff(4)),
+            Uniform::new("icc_eotf_e", coeff(5)),
+            Uniform::new("icc_eotf_f", coeff(6)),
         ]
     }
 }
