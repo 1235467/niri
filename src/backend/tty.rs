@@ -11,7 +11,7 @@ use std::time::Duration;
 use std::{io, mem};
 
 use anyhow::{anyhow, bail, ensure, Context};
-use bytemuck::cast_slice_mut;
+use bytemuck::{bytes_of_mut, cast_slice_mut};
 use drm_ffi::drm_mode_modeinfo;
 use libc::dev_t;
 use niri_config::output::{MaxBpc, Modeline};
@@ -28,6 +28,7 @@ use smithay::backend::drm::{
 };
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
+use smithay::backend::input::InputTime;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
@@ -402,16 +403,41 @@ pub struct SurfaceDmabufFeedback {
 
 struct GammaProps {
     crtc: crtc::Handle,
-    gamma_lut: property::Handle,
-    gamma_lut_size: property::Handle,
-    previous_blob: Option<NonZeroU64>,
+    mode: GammaMode,
     /// Optional CTM (Color Transform Matrix) property handle on the CRTC.
+    ///
+    /// Used by the ICC color management to apply the sRGB→display primaries matrix. When
+    /// `mode` is `GammaMode::Ctm`, the handle coincides with the one used for the gamma
+    /// fallback.
     ctm: Option<property::Handle>,
     previous_ctm_blob: Option<NonZeroU64>,
     /// Optional DEGAMMA_LUT property handle on the CRTC.
     degamma_lut: Option<property::Handle>,
-    degamma_lut_size: Option<property::Handle>,
+    degamma_lut_size: Option<u32>,
     previous_degamma_blob: Option<NonZeroU64>,
+}
+
+enum GammaMode {
+    /// GAMMA_LUT property.
+    Lut {
+        gamma_lut: property::Handle,
+        gamma_lut_size: u32,
+        previous_blob: Option<NonZeroU64>,
+    },
+    /// Legacy set_gamma() call.
+    Legacy {
+        gamma_size: u32,
+        previous_ramp: Option<Vec<u16>>,
+    },
+    /// Approximation through the CTM property.
+    ///
+    /// This is both less accurate (3×3 matrix instead of a LUT), and I think applies per-plane
+    /// pre-blending on some drivers, as opposed to the post-blending gamma transform. So it's used
+    /// only as the last resort fallback for Asahi.
+    Ctm {
+        ctm: property::Handle,
+        previous_blob: Option<NonZeroU64>,
+    },
 }
 
 struct ConnectorProperties<'a> {
@@ -609,6 +635,14 @@ impl Tty {
             SessionEvent::PauseSession => {
                 debug!("pausing session");
 
+                // We won't receive key or button releases for whatever is held down while the
+                // session is paused, so forget about all of it.
+                //
+                // Slightly cursed to do from an idle... But we don't have State here conveniently,
+                // and it should be fine to delay this until the loop callback.
+                niri.event_loop
+                    .insert_idle(|state| state.release_held_inputs(InputTime::now()));
+
                 self.libinput.suspend();
 
                 for device in self.devices.values_mut() {
@@ -700,7 +734,7 @@ impl Tty {
 
                     // Apply pending gamma changes and restore our existing gamma.
                     let device = self.devices.get_mut(&node).unwrap();
-                    for (crtc, surface) in device.surfaces.iter_mut() {
+                    for surface in device.surfaces.values_mut() {
                         if let Ok(mut props) =
                             ConnectorProperties::try_new(&device.drm, surface.connector)
                         {
@@ -723,18 +757,12 @@ impl Tty {
                             }
                         }
 
-                        if let Some(ramp) = surface.pending_gamma_change.take() {
-                            let ramp = ramp.as_deref();
-                            let res = if let Some(gamma_props) = &mut surface.gamma_props {
-                                gamma_props.set_gamma(&device.drm, ramp)
-                            } else {
-                                set_gamma_for_crtc(&device.drm, *crtc, ramp)
-                            };
-                            if let Err(err) = res {
-                                warn!("error applying pending gamma change: {err:?}");
-                            }
-                        } else if let Some(gamma_props) = &surface.gamma_props {
-                            if let Err(err) = gamma_props.restore_gamma(&device.drm) {
+                        if let Some(gamma_props) = &mut surface.gamma_props {
+                            if let Some(ramp) = surface.pending_gamma_change.take() {
+                                if let Err(err) = gamma_props.set_gamma(&device.drm, ramp) {
+                                    warn!("error applying pending gamma change: {err:?}");
+                                }
+                            } else if let Err(err) = gamma_props.restore_gamma(&device.drm) {
                                 warn!("error restoring gamma: {err:?}");
                             }
                         }
@@ -1278,12 +1306,20 @@ impl Tty {
         let disable_monitor_names = self.config.borrow().debug.disable_monitor_names;
         let output_name = device.known_crtc_name(&crtc, &connector, disable_monitor_names);
 
-        let non_desktop = find_drm_property(&device.drm, connector.handle(), "non-desktop")
+        let non_desktop_prop = find_drm_property(&device.drm, connector.handle(), "non-desktop")
             .and_then(|(_, info, value)| info.value_type().convert_value(value).as_boolean())
             .unwrap_or(false);
 
-        if non_desktop {
+        let config_drm_lease = self
+            .config
+            .borrow()
+            .outputs
+            .find(&output_name)
+            .is_some_and(|o| o.drm_lease);
+
+        if non_desktop_prop || config_drm_lease {
             debug!("output is non desktop");
+
             let description = output_name.format_description();
             if let Some(lease_state) = &mut device.drm_lease_state {
                 lease_state.add_connector::<State>(connector.handle(), connector_name, description);
@@ -1356,13 +1392,10 @@ impl Tty {
             .ok();
 
         // Reset gamma in case it was set before.
-        let res = if let Some(gamma_props) = &mut gamma_props {
-            gamma_props.set_gamma(&device.drm, None)
-        } else {
-            set_gamma_for_crtc(&device.drm, crtc, None)
-        };
-        if let Err(err) = res {
-            debug!("couldn't reset gamma: {err:?}");
+        if let Some(gamma_props) = &mut gamma_props {
+            if let Err(err) = gamma_props.set_gamma(&device.drm, None) {
+                debug!("couldn't reset gamma: {err:?}");
+            }
         }
 
         // Also reset DEGAMMA_LUT and CTM: a previous run with an ICC profile (ours or
@@ -1439,7 +1472,9 @@ impl Tty {
             output.user_data().insert_if_missing(|| PanelOrientation(x));
         }
         if let Some(params) = icc_passthrough {
-            output.user_data().insert_if_missing(|| IccPassthrough(params));
+            output
+                .user_data()
+                .insert_if_missing(|| IccPassthrough(params));
         }
 
         let render_node = device.render_node.unwrap_or(self.primary_render_node);
@@ -1633,6 +1668,11 @@ impl Tty {
             {
                 debug!("withdrawing non-desktop connector from DRM leasing");
 
+                // Revoke any ongoing lease.
+                device
+                    .active_leases
+                    .retain(|l| !l.connectors().any(|connector| connector == conn));
+
                 let conn = *conn;
                 device.non_desktop_connectors.remove(&(conn, crtc));
 
@@ -1785,6 +1825,14 @@ impl Tty {
                     "unexpected redraw state for output {name} (should be WaitingForVBlank); \
                      can happen when resuming from sleep or powering on monitors: {state:?}"
                 );
+
+                // Remove the leftover timer.
+                if let RedrawState::WaitingForEstimatedVBlank(token)
+                | RedrawState::WaitingForEstimatedVBlankAndQueued(token) = state
+                {
+                    niri.event_loop.remove(token);
+                }
+
                 true
             }
         };
@@ -1847,40 +1895,8 @@ impl Tty {
 
             niri.queue_redraw(&output);
         } else {
-            niri.send_frame_callbacks(&output);
-        }
-    }
-
-    fn on_estimated_vblank_timer(&self, niri: &mut Niri, output: Output) {
-        let span = tracy_client::span!("Tty::on_estimated_vblank_timer");
-
-        let name = output.name();
-        span.emit_text(&name);
-
-        let Some(output_state) = niri.output_state.get_mut(&output) else {
-            error!("missing output state for {name}");
-            return;
-        };
-
-        // We waited for the timer, now we can send frame callbacks again.
-        output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
-
-        match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
-            RedrawState::Idle => unreachable!(),
-            RedrawState::Queued => unreachable!(),
-            RedrawState::WaitingForVBlank { .. } => unreachable!(),
-            RedrawState::WaitingForEstimatedVBlank(_) => (),
-            // The timer fired just in front of a redraw.
-            RedrawState::WaitingForEstimatedVBlankAndQueued(_) => {
-                output_state.redraw_state = RedrawState::Queued;
-                return;
-            }
-        }
-
-        if output_state.unfinished_animations_remain {
-            niri.queue_redraw(&output);
-        } else {
-            niri.send_frame_callbacks(&output);
+            let monitors_active = niri.monitors_active && self.is_active();
+            niri.send_frame_callbacks(&output, monitors_active);
         }
     }
 
@@ -1929,6 +1945,10 @@ impl Tty {
         };
 
         span.emit_text(&surface.name.connector);
+
+        // We'll put it back after successfully submitting a frame.
+        // Otherwise, we won't be expecting a VBlank.
+        let vblank_frame = surface.vblank_frame.take();
 
         if !device.drm.is_active() {
             // This branch hits any time we try to render while the user had switched to a
@@ -2050,10 +2070,21 @@ impl Tty {
                             output_state.frame_callback_sequence =
                                 output_state.frame_callback_sequence.wrapping_add(1);
 
+                            // Put the Tracy frame back since we are expecting a VBlank.
+                            surface.vblank_frame = vblank_frame;
+
                             return RenderResult::Submitted;
                         }
                         Err(err) => {
                             warn!("error queueing frame: {err}");
+
+                            // This error can happen when we're trying to lock the session while on
+                            // another TTY, switch to this TTY, then try to draw the first red
+                            // background frame, and it fails to queue. In this case, the
+                            // framebuffer is not cleared, and we must attempt to queue the frame
+                            // again. Reset the buffer ages, so that the damage tracker doesn't
+                            // prevent us from submitting the same red frame.
+                            drm_compositor.reset_buffer_ages();
                         }
                     }
                 } else {
@@ -2065,12 +2096,6 @@ impl Tty {
                 warn!("error rendering frame: {err}");
             }
         }
-
-        // We're not expecting a vblank right after this.
-        drop(surface.vblank_frame.take());
-
-        // Queue a timer to fire at the predicted vblank time.
-        queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
 
         rv
     }
@@ -2146,13 +2171,10 @@ impl Tty {
 
         let surface = device.surfaces.get(&crtc).context("missing surface")?;
         if let Some(gamma_props) = &surface.gamma_props {
-            gamma_props.gamma_size(&device.drm)
+            Ok(gamma_props.gamma_size())
         } else {
-            let info = device
-                .drm
-                .get_crtc(crtc)
-                .context("error getting crtc info")?;
-            Ok(info.gamma_length())
+            // Setting gamma is not supported.
+            Ok(0)
         }
     }
 
@@ -2172,12 +2194,11 @@ impl Tty {
             return Ok(());
         }
 
-        let ramp = ramp.as_deref();
-        if let Some(gamma_props) = &mut surface.gamma_props {
-            gamma_props.set_gamma(&device.drm, ramp)
-        } else {
-            set_gamma_for_crtc(&device.drm, crtc, ramp)
-        }
+        let gamma_props = surface
+            .gamma_props
+            .as_mut()
+            .context("setting gamma is not supported")?;
+        gamma_props.set_gamma(&device.drm, ramp)
     }
 
     fn refresh_ipc_outputs(&self, niri: &mut Niri) {
@@ -2337,6 +2358,10 @@ impl Tty {
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        self.session.is_active()
+    }
+
     pub fn set_output_on_demand_vrr(&mut self, niri: &mut Niri, output: &Output, enable_vrr: bool) {
         let _span = tracy_client::span!("Tty::set_output_on_demand_vrr");
 
@@ -2481,6 +2506,16 @@ impl Tty {
                     continue;
                 };
 
+                if config.drm_lease {
+                    debug!(
+                        "output {:?}: drm-lease enabled, reinitializing for leasing",
+                        surface.name.connector
+                    );
+                    to_disconnect.push((node, crtc));
+                    to_connect.push((node, connector.clone(), crtc, surface.name.clone()));
+                    continue;
+                }
+
                 let mut mode = None;
                 if let Some(modeline) = &config.modeline {
                     match calculate_drm_mode_from_modeline(modeline) {
@@ -2596,6 +2631,43 @@ impl Tty {
             let config = self.config.borrow();
             let disable_monitor_names = config.debug.disable_monitor_names;
 
+            // stop leasing connectors iff presently leased & no longer configured for lease
+            for &(conn, crtc) in &device.non_desktop_connectors {
+                let Some(connector) = device.drm_scanner.connectors().get(&conn) else {
+                    continue;
+                };
+
+                let output_name = device.known_crtc_name(&crtc, connector, disable_monitor_names);
+                let output_config = config.outputs.find(&output_name);
+
+                // Check if the output was disabled in the config.
+                let off = output_config.is_some_and(|c| c.off);
+                if off || should_disable(&output_name.connector) {
+                    to_disconnect.push((node, crtc));
+                    continue;
+                }
+
+                let non_desktop_prop = find_drm_property(&device.drm, conn, "non-desktop")
+                    .and_then(|(_, info, value)| {
+                        info.value_type().convert_value(value).as_boolean()
+                    })
+                    .unwrap_or(false);
+                if non_desktop_prop {
+                    continue; // always lease connectors w/ non-desktop prop
+                }
+
+                if output_config.is_some_and(|c| c.drm_lease) {
+                    continue;
+                }
+
+                debug!(
+                    "output {:?}: drm-lease disabled, reinitializing as desktop output",
+                    output_name.connector
+                );
+                to_disconnect.push((node, crtc));
+                to_connect.push((node, connector.clone(), crtc, output_name));
+            }
+
             for (connector, crtc) in device.drm_scanner.crtcs() {
                 // Check if connected.
                 if connector.state() != connector::State::Connected {
@@ -2686,7 +2758,7 @@ impl GammaProps {
         let props = device
             .get_properties(crtc)
             .context("error getting properties")?;
-        for (prop, _) in props {
+        for (prop, value) in props {
             let Ok(info) = device.get_property(prop) else {
                 continue;
             };
@@ -2697,22 +2769,24 @@ impl GammaProps {
 
             match name {
                 "GAMMA_LUT" => {
-                    ensure!(
-                        matches!(info.value_type(), property::ValueType::Blob),
-                        "wrong GAMMA_LUT value type"
-                    );
-                    gamma_lut = Some(prop);
+                    if matches!(info.value_type(), property::ValueType::Blob) {
+                        gamma_lut = Some(prop);
+                    } else {
+                        debug!("wrong GAMMA_LUT value type");
+                    }
                 }
                 "GAMMA_LUT_SIZE" => {
-                    ensure!(
-                        matches!(info.value_type(), property::ValueType::UnsignedRange(_, _)),
-                        "wrong GAMMA_LUT_SIZE value type"
-                    );
-                    gamma_lut_size = Some(prop);
+                    if matches!(info.value_type(), property::ValueType::UnsignedRange(_, _)) {
+                        gamma_lut_size = Some(value as u32);
+                    } else {
+                        debug!("wrong GAMMA_LUT_SIZE value type");
+                    }
                 }
                 "CTM" => {
                     if matches!(info.value_type(), property::ValueType::Blob) {
                         ctm = Some(prop);
+                    } else {
+                        debug!("wrong CTM value type");
                     }
                 }
                 "DEGAMMA_LUT" => {
@@ -2722,21 +2796,43 @@ impl GammaProps {
                 }
                 "DEGAMMA_LUT_SIZE" => {
                     if matches!(info.value_type(), property::ValueType::UnsignedRange(_, _)) {
-                        degamma_lut_size = Some(prop);
+                        degamma_lut_size = Some(value as u32);
                     }
                 }
                 _ => (),
             }
         }
 
-        let gamma_lut = gamma_lut.context("missing GAMMA_LUT property")?;
-        let gamma_lut_size = gamma_lut_size.context("missing GAMMA_LUT_SIZE property")?;
+        let mode = if let (Some(gamma_lut), Some(gamma_lut_size)) = (gamma_lut, gamma_lut_size) {
+            GammaMode::Lut {
+                gamma_lut,
+                gamma_lut_size,
+                previous_blob: None,
+            }
+        } else {
+            // Try legacy gamma first.
+            let info = device.get_crtc(crtc).context("error getting crtc info")?;
+            let gamma_size = info.gamma_length();
+            if gamma_size != 0 {
+                GammaMode::Legacy {
+                    gamma_size,
+                    previous_ramp: None,
+                }
+            } else {
+                let ctm = ctm.context("setting gamma is not supported")?;
+                debug!(
+                    "missing GAMMA_LUT and legacy gamma; using less accurate CTM for gamma control"
+                );
+                GammaMode::Ctm {
+                    ctm,
+                    previous_blob: None,
+                }
+            }
+        };
 
         Ok(Self {
             crtc,
-            gamma_lut,
-            gamma_lut_size,
-            previous_blob: None,
+            mode,
             ctm,
             previous_ctm_blob: None,
             degamma_lut,
@@ -2745,28 +2841,36 @@ impl GammaProps {
         })
     }
 
-    fn gamma_size(&self, device: &DrmDevice) -> anyhow::Result<u32> {
-        let value = get_drm_property(device, self.crtc, self.gamma_lut_size)
-            .context("missing GAMMA_LUT_SIZE property")?;
-        Ok(value as u32)
+    fn gamma_size(&self) -> u32 {
+        match &self.mode {
+            GammaMode::Lut { gamma_lut_size, .. } => *gamma_lut_size,
+            GammaMode::Legacy { gamma_size, .. } => *gamma_size,
+            GammaMode::Ctm { .. } => 256, // Smallest size used by drivers.
+        }
     }
 
-    fn degamma_size(&self, device: &DrmDevice) -> anyhow::Result<u32> {
-        let prop = self
-            .degamma_lut_size
-            .context("CRTC has no DEGAMMA_LUT_SIZE property")?;
-        let value = get_drm_property(device, self.crtc, prop)
-            .context("missing DEGAMMA_LUT_SIZE property")?;
-        Ok(value as u32)
+    fn degamma_size(&self) -> Option<u32> {
+        self.degamma_lut_size
     }
 
-    fn set_gamma(&mut self, device: &DrmDevice, gamma: Option<&[u16]>) -> anyhow::Result<()> {
+    fn set_gamma(&mut self, device: &DrmDevice, gamma: Option<Vec<u16>>) -> anyhow::Result<()> {
         let _span = tracy_client::span!("GammaProps::set_gamma");
 
+        let (prop, prop_name) = match &mut self.mode {
+            GammaMode::Lut { gamma_lut, .. } => (*gamma_lut, "GAMMA_LUT"),
+            GammaMode::Ctm { ctm, .. } => (*ctm, "CTM"),
+            GammaMode::Legacy {
+                gamma_size,
+                previous_ramp,
+            } => {
+                set_gamma_for_crtc(device, self.crtc, *gamma_size, gamma.as_deref())?;
+                *previous_ramp = gamma;
+                return Ok(());
+            }
+        };
+
         let blob = if let Some(gamma) = gamma {
-            let gamma_size = self
-                .gamma_size(device)
-                .context("error getting gamma size")? as usize;
+            let gamma_size = self.gamma_size() as usize;
 
             ensure!(gamma.len() == gamma_size * 3, "wrong gamma length");
 
@@ -2779,21 +2883,55 @@ impl GammaProps {
                 pub blue: u16,
                 pub reserved: u16,
             }
+            #[allow(non_camel_case_types)]
+            #[repr(C)]
+            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+            pub struct drm_color_ctm {
+                pub matrix: [u64; 9],
+            }
 
             let (red, rest) = gamma.split_at(gamma_size);
-            let (blue, green) = rest.split_at(gamma_size);
-            let mut data = zip(zip(red, blue), green)
-                .map(|((&red, &green), &blue)| drm_color_lut {
-                    red,
-                    green,
-                    blue,
-                    reserved: 0,
-                })
-                .collect::<Vec<_>>();
-            let data = cast_slice_mut(&mut data);
+            let (green, blue) = rest.split_at(gamma_size);
+            let blob = if let GammaMode::Lut { .. } = self.mode {
+                let mut data = zip(zip(red, green), blue)
+                    .map(|((&red, &green), &blue)| drm_color_lut {
+                        red,
+                        green,
+                        blue,
+                        reserved: 0,
+                    })
+                    .collect::<Vec<_>>();
 
-            let blob = drm_ffi::mode::create_property_blob(device.as_fd(), data)
-                .context("error creating property blob")?;
+                drm_ffi::mode::create_property_blob(device.as_fd(), cast_slice_mut(&mut data))
+                    .context("error creating property blob")?
+            } else {
+                /// Transforms a u16 gamma value into a S31.32 value for the CTM matrix.
+                fn from_u16_to_s31_32(value: u16) -> u64 {
+                    let normalized = value as f64 / u16::MAX as f64;
+                    (normalized * (1u64 << 32) as f64) as u64
+                }
+
+                // See https://invent.kde.org/plasma/kwin/-/commit/f2417a85233e1b7c1c68039230c45554f1069694
+                // and https://melissawen.github.io/blog/2023/08/21/amd-steamdeck-colors
+                // for context. Create an approximation for color conversion based on
+                // a linear interpretation of the gamma ramp received.
+                let mut data = drm_color_ctm {
+                    matrix: [
+                        from_u16_to_s31_32(red[gamma_size - 1]),
+                        0,
+                        0,
+                        0,
+                        from_u16_to_s31_32(green[gamma_size - 1]),
+                        0,
+                        0,
+                        0,
+                        from_u16_to_s31_32(blue[gamma_size - 1]),
+                    ],
+                };
+
+                drm_ffi::mode::create_property_blob(device.as_fd(), bytes_of_mut(&mut data))
+                    .context("error creating property blob")?
+            };
             NonZeroU64::new(u64::from(blob.blob_id))
         } else {
             None
@@ -2804,26 +2942,29 @@ impl GammaProps {
 
             let blob = blob.map(NonZeroU64::get).unwrap_or(0);
             device
-                .set_property(
-                    self.crtc,
-                    self.gamma_lut,
-                    property::Value::Blob(blob).into(),
-                )
-                .context("error setting GAMMA_LUT")
+                .set_property(self.crtc, prop, property::Value::Blob(blob).into())
+                .with_context(|| format!("error setting {prop_name}"))
                 .inspect_err(|_| {
                     if blob != 0 {
                         // Destroy the blob we just allocated.
                         if let Err(err) = device.destroy_property_blob(blob) {
-                            warn!("error destroying GAMMA_LUT property blob: {err:?}");
+                            warn!("error destroying {prop_name} property blob: {err:?}");
                         }
                     }
                 })?;
         }
 
-        if let Some(blob) = mem::replace(&mut self.previous_blob, blob) {
-            if let Err(err) = device.destroy_property_blob(blob.get()) {
-                warn!("error destroying previous GAMMA_LUT blob: {err:?}");
+        if let GammaMode::Lut { previous_blob, .. } | GammaMode::Ctm { previous_blob, .. } =
+            &mut self.mode
+        {
+            if let Some(blob) = mem::replace(previous_blob, blob) {
+                if let Err(err) = device.destroy_property_blob(blob.get()) {
+                    warn!("error destroying previous {prop_name} blob: {err:?}");
+                }
             }
+        } else {
+            // Legacy early-returns at the start of the function.
+            unreachable!();
         }
 
         Ok(())
@@ -2832,14 +2973,30 @@ impl GammaProps {
     fn restore_gamma(&self, device: &DrmDevice) -> anyhow::Result<()> {
         let _span = tracy_client::span!("GammaProps::restore_gamma");
 
-        let blob = self.previous_blob.map(NonZeroU64::get).unwrap_or(0);
-        device
-            .set_property(
-                self.crtc,
-                self.gamma_lut,
-                property::Value::Blob(blob).into(),
-            )
-            .context("error setting GAMMA_LUT")?;
+        match &self.mode {
+            GammaMode::Lut {
+                gamma_lut,
+                previous_blob,
+                ..
+            } => {
+                let blob = previous_blob.map(NonZeroU64::get).unwrap_or(0);
+                device
+                    .set_property(self.crtc, *gamma_lut, property::Value::Blob(blob).into())
+                    .context("error setting GAMMA_LUT")?;
+            }
+            GammaMode::Ctm { ctm, previous_blob } => {
+                let blob = previous_blob.map(NonZeroU64::get).unwrap_or(0);
+                device
+                    .set_property(self.crtc, *ctm, property::Value::Blob(blob).into())
+                    .context("error setting CTM")?;
+            }
+            GammaMode::Legacy {
+                gamma_size,
+                previous_ramp,
+            } => {
+                set_gamma_for_crtc(device, self.crtc, *gamma_size, previous_ramp.as_deref())?;
+            }
+        }
 
         Ok(())
     }
@@ -2886,10 +3043,15 @@ impl GammaProps {
             return;
         }
 
+        let gamma_lut = match &self.mode {
+            GammaMode::Lut { gamma_lut, .. } => Some(*gamma_lut),
+            _ => None,
+        };
+
         for (prop, name) in [
             (self.degamma_lut, "DEGAMMA_LUT"),
             (self.ctm, "CTM"),
-            (Some(self.gamma_lut), "GAMMA_LUT"),
+            (gamma_lut, "GAMMA_LUT"),
         ] {
             if let Some(prop) = prop {
                 if let Err(err) =
@@ -2960,11 +3122,7 @@ impl GammaProps {
 
             let blob_val = new_blob.map(NonZeroU64::get).unwrap_or(0);
             device
-                .set_property(
-                    self.crtc,
-                    ctm_prop,
-                    property::Value::Blob(blob_val).into(),
-                )
+                .set_property(self.crtc, ctm_prop, property::Value::Blob(blob_val).into())
                 .context("error setting CTM")
                 .inspect_err(|_| {
                     if blob_val != 0 {
@@ -2982,35 +3140,41 @@ impl GammaProps {
         }
 
         // --- GAMMA_LUT (override with ICC gamma if provided, else keep existing ramp) ---
-        if transforms.is_some() {
-            // Apply the display TRC as the GAMMA_LUT.
-            let t = transforms.unwrap();
-            let mut data = bytemuck::cast_slice::<_, u8>(&t.gamma).to_vec();
-            let new_blob = {
-                let blob = drm_ffi::mode::create_property_blob(device.as_fd(), &mut data)
-                    .context("error creating GAMMA_LUT (ICC) blob")?;
-                NonZeroU64::new(u64::from(blob.blob_id))
-            };
+        if let Some(t) = transforms {
+            if let GammaMode::Lut {
+                gamma_lut,
+                previous_blob,
+                ..
+            } = &mut self.mode
+            {
+                // Apply the display TRC as the GAMMA_LUT.
+                let mut data = bytemuck::cast_slice::<_, u8>(&t.gamma).to_vec();
+                let new_blob = {
+                    let blob = drm_ffi::mode::create_property_blob(device.as_fd(), &mut data)
+                        .context("error creating GAMMA_LUT (ICC) blob")?;
+                    NonZeroU64::new(u64::from(blob.blob_id))
+                };
 
-            let blob_val = new_blob.map(NonZeroU64::get).unwrap_or(0);
-            device
-                .set_property(
-                    self.crtc,
-                    self.gamma_lut,
-                    property::Value::Blob(blob_val).into(),
-                )
-                .context("error setting GAMMA_LUT (ICC)")
-                .inspect_err(|_| {
-                    if blob_val != 0 {
-                        if let Err(err) = device.destroy_property_blob(blob_val) {
-                            warn!("error destroying GAMMA_LUT (ICC) blob: {err:?}");
+                let blob_val = new_blob.map(NonZeroU64::get).unwrap_or(0);
+                device
+                    .set_property(
+                        self.crtc,
+                        *gamma_lut,
+                        property::Value::Blob(blob_val).into(),
+                    )
+                    .context("error setting GAMMA_LUT (ICC)")
+                    .inspect_err(|_| {
+                        if blob_val != 0 {
+                            if let Err(err) = device.destroy_property_blob(blob_val) {
+                                warn!("error destroying GAMMA_LUT (ICC) blob: {err:?}");
+                            }
                         }
-                    }
-                })?;
+                    })?;
 
-            if let Some(old) = mem::replace(&mut self.previous_blob, new_blob) {
-                if let Err(err) = device.destroy_property_blob(old.get()) {
-                    warn!("error destroying previous GAMMA_LUT blob: {err:?}");
+                if let Some(old) = mem::replace(previous_blob, new_blob) {
+                    if let Err(err) = device.destroy_property_blob(old.get()) {
+                        warn!("error destroying previous GAMMA_LUT blob: {err:?}");
+                    }
                 }
             }
         }
@@ -3171,24 +3335,6 @@ fn find_drm_property(
     })
 }
 
-fn get_drm_property(
-    drm: &DrmDevice,
-    resource: impl ResourceHandle,
-    prop: property::Handle,
-) -> Option<property::RawValue> {
-    let props = match drm.get_properties(resource) {
-        Ok(props) => props,
-        Err(err) => {
-            warn!("error getting properties: {err:?}");
-            return None;
-        }
-    };
-
-    props
-        .into_iter()
-        .find_map(|(handle, value)| (handle == prop).then_some(value))
-}
-
 fn refresh_interval(mode: DrmMode) -> Duration {
     let clock = mode.clock() as u64;
     let htotal = mode.hsync().2 as u64;
@@ -3227,52 +3373,6 @@ fn suspend() -> anyhow::Result<()> {
     .context("error suspending")?;
 
     Ok(())
-}
-
-fn queue_estimated_vblank_timer(
-    niri: &mut Niri,
-    output: Output,
-    target_presentation_time: Duration,
-) {
-    let output_state = niri.output_state.get_mut(&output).unwrap();
-    match mem::take(&mut output_state.redraw_state) {
-        RedrawState::Idle => unreachable!(),
-        RedrawState::Queued => (),
-        RedrawState::WaitingForVBlank { .. } => unreachable!(),
-        RedrawState::WaitingForEstimatedVBlank(token)
-        | RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
-            output_state.redraw_state = RedrawState::WaitingForEstimatedVBlank(token);
-            return;
-        }
-    }
-
-    let now = get_monotonic_time();
-    let mut duration = target_presentation_time.saturating_sub(now);
-
-    // No use setting a zero timer, since we'll send frame callbacks anyway right after the call to
-    // render(). This can happen for example with unknown presentation time from DRM.
-    if duration.is_zero() {
-        duration += output_state
-            .frame_clock
-            .refresh_interval()
-            // Unknown refresh interval, i.e. winit backend. Would be good to estimate it somehow
-            // but it's not that important for this code path.
-            .unwrap_or(Duration::from_micros(16_667));
-    }
-
-    trace!("queueing estimated vblank timer to fire in {duration:?}");
-
-    let timer = Timer::from_duration(duration);
-    let token = niri
-        .event_loop
-        .insert_source(timer, move |_, _, data| {
-            data.backend
-                .tty()
-                .on_estimated_vblank_timer(&mut data.niri, output.clone());
-            TimeoutAction::Drop
-        })
-        .unwrap();
-    output_state.redraw_state = RedrawState::WaitingForEstimatedVBlank(token);
 }
 
 pub fn calculate_drm_mode_from_modeline(modeline: &Modeline) -> anyhow::Result<DrmMode> {
@@ -3679,17 +3779,15 @@ fn is_vrr_capable(device: &DrmDevice, connector: connector::Handle) -> Option<bo
     info.value_type().convert_value(value).as_boolean()
 }
 
-pub fn set_gamma_for_crtc(
+fn set_gamma_for_crtc(
     device: &DrmDevice,
     crtc: crtc::Handle,
+    gamma_length: u32,
     ramp: Option<&[u16]>,
 ) -> anyhow::Result<()> {
     let _span = tracy_client::span!("set_gamma_for_crtc");
 
-    let info = device.get_crtc(crtc).context("error getting crtc info")?;
-    let gamma_length = info.gamma_length() as usize;
-
-    ensure!(gamma_length != 0, "setting gamma is not supported");
+    let gamma_length = gamma_length as usize;
 
     let mut temp;
     let ramp = if let Some(ramp) = ramp {
@@ -3746,22 +3844,20 @@ fn apply_icc_to_gamma_props(
         return None;
     };
 
-    let gamma_size = match props.gamma_size(device) {
-        Ok(n) => n as usize,
-        Err(err) => {
-            warn!("failed to query GAMMA_LUT_SIZE: {err:?}");
-            return None;
-        }
-    };
+    // The ICC transforms need GAMMA_LUT to apply the display TRC; without it (legacy gamma
+    // or CTM-only fallback), color management can't work.
+    if !matches!(props.mode, GammaMode::Lut { .. }) {
+        warn!(
+            "ICC profile configured but CRTC only supports legacy gamma or CTM fallback; \
+             ICC color management not applied"
+        );
+        return None;
+    }
 
-    let degamma_size = if props.degamma_lut.is_some() && props.degamma_lut_size.is_some() {
-        match props.degamma_size(device) {
-            Ok(n) => Some(n as usize),
-            Err(err) => {
-                warn!("failed to query DEGAMMA_LUT_SIZE: {err:?}");
-                None
-            }
-        }
+    let gamma_size = props.gamma_size() as usize;
+
+    let degamma_size = if props.degamma_lut.is_some() {
+        props.degamma_size().map(|n| n as usize)
     } else {
         None
     };

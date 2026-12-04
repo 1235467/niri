@@ -144,8 +144,7 @@ fn mat3_mul(a: &Mat3, b: &Mat3) -> Mat3 {
 
 /// Invert a 3×3 matrix via cofactors.
 fn mat3_inv(m: &Mat3) -> anyhow::Result<Mat3> {
-    let det = m[0] * (m[4] * m[8] - m[5] * m[7])
-        - m[1] * (m[3] * m[8] - m[5] * m[6])
+    let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
         + m[2] * (m[3] * m[7] - m[4] * m[6]);
     if det.abs() < 1e-12 {
         anyhow::bail!("ICC matrix is singular (det={det})");
@@ -642,7 +641,10 @@ impl IccProfile {
         // values and GAMMA to re-encode. Without either, applying the CTM would operate
         // on gamma-encoded values, which is invalid — fall back to TRC-only correction.
         if let (Some(degamma_size), true) = (degamma_size, ctm_supported) {
-            anyhow::ensure!(degamma_size >= 2, "DEGAMMA_LUT_SIZE too small ({degamma_size})");
+            anyhow::ensure!(
+                degamma_size >= 2,
+                "DEGAMMA_LUT_SIZE too small ({degamma_size})"
+            );
 
             // --- CTM ---
             // We want: display_linear = CTM × sRGB_linear

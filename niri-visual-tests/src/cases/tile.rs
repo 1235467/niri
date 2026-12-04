@@ -126,6 +126,7 @@ impl TestCase for Tile {
             renderer,
             target: RenderTarget::Output,
             xray: None,
+            icc_passthrough: None,
         };
         let xray_pos = XrayPos::new(location, 1.);
         self.tile

@@ -274,6 +274,7 @@ impl TestCase for Layout {
             renderer,
             target: RenderTarget::Output,
             xray: None,
+            icc_passthrough: None,
         };
         self.layout
             .monitor_for_output(&self.output)
