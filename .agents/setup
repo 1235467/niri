@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Orb setup for niri: system libraries, Rust toolchain, crate downloads, and a warm
+# `cargo check` so agents start with a usable build cache instead of rebuilding from zero.
+set -euo pipefail
+
+start=$SECONDS
+step_start=$SECONDS
+log() {
+    printf '\n[niri setup %3ds] %s\n' "$((SECONDS - start))" "$*"
+}
+step() {
+    log "$*"
+    step_start=$SECONDS
+}
+step_done() {
+    log "  done in $((SECONDS - step_start))s"
+}
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+# --- System libraries -------------------------------------------------------------
+# Same set as .github/workflows/ci.yml (DEPS_APT), plus libadwaita for
+# niri-visual-tests and libclang for crates built by bindgen.
+packages=(
+    curl gcc pkg-config clang libclang-dev
+    libudev-dev libgbm-dev libdrm-dev libxkbcommon-dev libegl1-mesa-dev libwayland-dev
+    libinput-dev libdbus-1-dev libsystemd-dev libseat-dev libpipewire-0.3-dev
+    libpango1.0-dev libdisplay-info-dev libadwaita-1-dev
+)
+
+missing=()
+for pkg in "${packages[@]}"; do
+    dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+done
+
+if ((${#missing[@]})); then
+    step "installing ${#missing[@]} apt packages"
+    export DEBIAN_FRONTEND=noninteractive
+    sudo -n apt-get update -q
+    sudo -n apt-get install -y -q --no-install-recommends "${missing[@]}"
+    step_done
+else
+    log "all apt packages already installed"
+fi
+
+# --- Rust toolchain ---------------------------------------------------------------
+export PATH="$HOME/.cargo/bin:$PATH"
+
+if ! command -v cargo >/dev/null 2>&1; then
+    step "installing Rust toolchain (stable, 1.88 is the MSRV)"
+    curl --proto '=https' --tlsv1.2 -sSf --compressed https://sh.rustup.rs |
+        sh -s -- -y --profile minimal --default-toolchain stable --component clippy --component rustfmt
+    step_done
+fi
+
+if ! rustc --version >/dev/null 2>&1; then
+    step "installing stable toolchain"
+    rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+    step_done
+fi
+
+# rustup is installed from scratch only once, but a snapshot may predate a component.
+step "ensuring Rust components clippy and rustfmt"
+rustup component add clippy rustfmt
+step_done
+
+# Make the toolchain visible to Amp's non-interactive login shells and supervised
+# services, even if rustup's own profile edits are missing from this snapshot.
+cargo_marker='# rust toolchain for Amp orbs'
+cargo_block="$cargo_marker
+if [ -d \"\$HOME/.cargo/bin\" ]; then
+    case \":\$PATH:\" in *\":\$HOME/.cargo/bin:\"*) ;; *) export PATH=\"\$HOME/.cargo/bin:\$PATH\" ;; esac
+fi"
+for profile in "$HOME/.bash_profile" "$HOME/.profile"; do
+    if ! grep -Fqx "$cargo_marker" "$profile" 2>/dev/null; then
+        step "adding cargo to $profile"
+        printf '\n%s\n' "$cargo_block" >>"$profile"
+        step_done
+    fi
+done
+
+# --- Dependencies ----------------------------------------------------------------
+step "fetching crates (Cargo.lock)"
+cargo fetch --locked
+step_done
+
+# `cargo check` type-checks the workspace (including tests) and leaves its artifacts in
+# target/, which the project snapshot carries into new orbs. niri-visual-tests is excluded
+# like in CI's test job; it is built separately and needs libadwaita at runtime.
+# Tests additionally need codegen, so expect the first `cargo test` to build more.
+step "cargo check --workspace --exclude niri-visual-tests --all-targets"
+cargo check --workspace --exclude niri-visual-tests --all-targets
+step_done
+
+log "setup complete in $((SECONDS - start))s"

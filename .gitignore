@@ -2,3 +2,6 @@
 /result
 
 .idea
+
+# Amp orb portals
+.amp/portals/*

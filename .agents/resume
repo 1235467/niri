@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# niri needs no per-wake authentication, database, or service repair: the Rust
+# toolchain and crate caches live in the project snapshot. Keep this fast.
+set -euo pipefail
+
+if [ -d "$HOME/.cargo/bin" ]; then
+    case ":$PATH:" in
+        *":$HOME/.cargo/bin:"*) ;;
+        *) export PATH="$HOME/.cargo/bin:$PATH" ;;
+    esac
+fi
+
+# A snapshot missing the toolchain means setup did not finish; fail loudly rather
+# than letting the first build fail with a confusing "cargo: command not found".
+command -v cargo >/dev/null 2>&1
